@@ -1,20 +1,28 @@
 /**
  * ============================================================
- *  Sign Language Glove — ESP32 DevKit V1
+ *  Sign Language Glove — ESP32-S3 N16R8 / ESP32 DevKit V1
  * ============================================================
- *  Hardware:
- *    - 5x Flex Sensors    → GPIO 32, 33, 34, 35, 36 (VP)
+ *  Hardware (ESP32-S3 N16R8):
+ *    - 5x Flex Sensors    → GPIO 4, 5, 6, 7, 1 (ADC1 channels)
  *      + 68kΩ pull-down resistors on each pin to GND
- *    - MPU6050 (I2C)      → SDA=GPIO21, SCL=GPIO22
+ *    - MPU6050 / MPU6500  → I2C (SDA=GPIO 8, SCL=GPIO 9)
+ *      + Auto-detection for 0x68 (AD0=GND) & 0x69 (AD0=VCC)
+ *      + Auto-identification of MPU-6050 vs MPU-6500 / 9250
+ *    - ST7735 TFT 1.8"    → CS=10, DC=14, RST=15, SCK=12, MOSI=11
+ *
+ *  Hardware (Classic ESP32 DevKit V1 fallback):
+ *    - 5x Flex Sensors    → GPIO 33, 32, 34, 35, 36 (VP)
+ *    - MPU6050 / MPU6500  → SDA=GPIO 21, SCL=GPIO 22
  *    - ST7735 TFT 1.8"    → CS=5, DC=2, RST=4, SCK=18, MOSI=23
  *
  *  Gestures recognized (ISL-based):
  *    Hearing, Thank You, Morning, I, Bye, Name, Indian
  *
  *  Workflow:
- *    1. Boot → 3-second TFT countdown while hand held FLAT/OPEN
- *    2. Calibration reads baseline ADC values (= "open hand")
- *    3. Loop: read sensors → normalize → match gesture → display
+ *    1. Boot → Auto-scan I2C for MPU-6050 / MPU-6500 at 0x68 / 0x69
+ *    2. 3-second TFT countdown while hand held FLAT/OPEN
+ *    3. Two-step calibration reads baseline (open) & fist (closed)
+ *    4. Loop: read sensors → normalize → match gesture → display & WS
  * ============================================================
  */
 
@@ -108,6 +116,7 @@ public:
 class MPU6050 {
 public:
   void initialize() {}
+  void setAddress(uint8_t, void* = 0) {}
   bool testConnection() { return true; }
   void getMotion6(int16_t*, int16_t*, int16_t*, int16_t*, int16_t*, int16_t*) {}
 };
@@ -139,6 +148,7 @@ static WireStub Wire;
 inline int snprintf(char*, size_t, const char*, ...) { return 0; }
 inline int analogRead(int) { return 0; }
 inline void analogSetWidth(int) {}
+inline void analogReadResolution(int) {}
 inline void analogSetPinAttenuation(int, int) {}
 inline void pinMode(int, int) {}
 inline void delay(unsigned long) {}
@@ -165,35 +175,87 @@ inline double sqrt(double x) { return 0.0; }
 /* =========================================================================
    WIFI & WEBSOCKETS CONFIGURATION
    ========================================================================= */
-const char* ssid = "MUTHU KUMARAN SIVA";
-const char* password = "Mks05052006.";
+const char* ssid = "POCO";
+const char* password = "lalitkishore27";
 
 WebSocketsServer webSocket = WebSocketsServer(81);
 
 /* =========================================================================
    PIN DEFINITIONS
    ========================================================================= */
-// Flex Sensors (Analog Input)
-#define FLEX_THUMB  33
-#define FLEX_INDEX  32
-#define FLEX_MIDDLE 34
-#define FLEX_RING   35
-#define FLEX_LITTLE 36  // VP — input only, external 68kΩ pull-down required
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(ARDUINO_ESP32S3_DEV)
+// ESP32-S3 N16R8 Pin Mapping
+// NOTE: On ESP32-S3 N16R8, GPIO 33-37 are dedicated to Octal PSRAM/Flash.
+// All flex sensors use ADC1 pins (GPIO 1-10) which remain functional with WiFi.
+#define FLEX_THUMB    4   // ADC1_CH3
+#define FLEX_INDEX    5   // ADC1_CH4
+#define FLEX_MIDDLE   6   // ADC1_CH5
+#define FLEX_RING     7   // ADC1_CH6
+#define FLEX_LITTLE   1   // ADC1_CH0
 
-// TFT Display (Hardware SPI)
-#define TFT_CS  5
-#define TFT_DC  2
-#define TFT_RST 4
+// I2C Pins for MPU6050 / MPU6500 (ESP32-S3 defaults)
+#define I2C_SDA_PIN   8
+#define I2C_SCL_PIN   9
+
+// TFT Display (ST7735 Hardware SPI on ESP32-S3)
+#define TFT_CS        10  // Hardware SPI SS
+#define TFT_DC        14  // Data / Command
+#define TFT_RST       15  // Reset
+#define TFT_SCK       12  // Hardware SPI SCK
+#define TFT_MOSI      11  // Hardware SPI MOSI
+#define TFT_MISO      13  // Hardware SPI MISO
+
+#else
+// Classic ESP32 DevKit V1 Pin Mapping
+#define FLEX_THUMB    33
+#define FLEX_INDEX    32
+#define FLEX_MIDDLE   34
+#define FLEX_RING     35
+#define FLEX_LITTLE   36  // VP — input only, external 68kΩ pull-down required
+
+// I2C Pins for MPU6050 / MPU6500 (Classic ESP32 defaults)
+#define I2C_SDA_PIN   21
+#define I2C_SCL_PIN   22
+
+// TFT Display (ST7735 Hardware SPI on Classic ESP32)
+#define TFT_CS        5
+#define TFT_DC        2
+#define TFT_RST       4
+#define TFT_SCK       18
+#define TFT_MOSI      23
+#define TFT_MISO      19
+#endif
 
 /* =========================================================================
    GLOBAL INSTANCES
    ========================================================================= */
 Adafruit_ST7735 tft = Adafruit_ST7735(TFT_CS, TFT_DC, TFT_RST);
 GFXcanvas16 canvas(160, 128); // Landscape 160x128 buffer
+#if defined(ARDUINO)
+// Custom driver subclass providing dynamic runtime address assignment
+class MPU_Driver : public MPU6050 {
+public:
+  MPU_Driver() : MPU6050() {}
+  void setAddress(uint8_t addr, void* wire = &Wire) {
+    devAddr = addr;
+    wireObj = wire;
+  }
+};
+MPU_Driver mpu;
+#else
 MPU6050 mpu;
+#endif
+
+// IMU Hardware State & Identification
+bool    mpuConnected      = false; // Tracks whether MPU6050 or MPU6500 was found
+uint8_t mpuAddress        = 0x68;  // Detected I2C address (0x68 or 0x69)
+uint8_t mpuWhoAmI         = 0x00;  // Detected WHO_AM_I register value (0x68=6050, 0x70=6500, etc.)
+String  mpuChipModel      = "None";// "MPU-6050", "MPU-6500", etc.
 
 // Forward Declarations
 void readIMURaw(float &roll, float &pitch);
+bool probeIMUAtAddress(uint8_t addr, uint8_t &whoAmIOut, String &modelOut);
+bool setupMPUDevice(uint8_t addr, const String &model);
 
 /* =========================================================================
    GESTURE SYSTEM
@@ -265,7 +327,6 @@ int baseline[5]      = {0, 0, 0, 0, 0};
 // Raw ADC readings for each finger when hand is CLOSED (fist)
 int full_bend[5]     = {0, 0, 0, 0, 0};
 bool calibrated      = false;
-bool mpuConnected    = false; // Tracks whether MPU6050 was found at boot
 float rollOffset     = 0.0f;  // Software IMU offsets
 float pitchOffset    = 0.0f;
 
@@ -575,8 +636,8 @@ void runCalibration() {
                   i, baseline[i], full_bend[i]);
   }
   if (mpuConnected) {
-    Serial.printf("  MPU6050 Offsets: RollOffset=%.2f  PitchOffset=%.2f\n",
-                  rollOffset, pitchOffset);
+    Serial.printf("  %s (0x%02X) Offsets: RollOffset=%.2f  PitchOffset=%.2f\n",
+                  mpuChipModel.c_str(), mpuAddress, rollOffset, pitchOffset);
   }
 
   drawCalibrationDone();
@@ -688,8 +749,12 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length
     case WStype_CONNECTED: {
       IPAddress ip = webSocket.remoteIP(num);
       Serial.printf("[WS #%u] Client Connected from %d.%d.%d.%d\n", num, ip[0], ip[1], ip[2], ip[3]);
-      // Send connection acknowledgement packet to Kinex web client
-      webSocket.sendTXT(num, "{\"status\":\"CONNECTED\",\"device\":\"KINEX_SMART_GLOVE\"}");
+      // Send connection acknowledgement packet to Kinex web client including detected IMU info
+      char ackBuf[180];
+      snprintf(ackBuf, sizeof(ackBuf),
+        "{\"status\":\"CONNECTED\",\"device\":\"KINEX_SMART_GLOVE\",\"imu\":\"%s\",\"imu_addr\":\"0x%02X\"}",
+        mpuConnected ? mpuChipModel.c_str() : "NONE", mpuAddress);
+      webSocket.sendTXT(num, ackBuf);
       break;
     }
     case WStype_TEXT: {
@@ -712,56 +777,236 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length
 }
 
 /* =========================================================================
+   MPU6050 / MPU6500 MULTI-ADDRESS & CHIP DETECTION
+   ========================================================================= */
+
+/**
+ * Probes a specific I2C address for an InvenSense IMU (MPU-6050, MPU-6500, MPU-9250, clones)
+ * Reads WHO_AM_I register (0x75) to accurately identify the chip type.
+ */
+bool probeIMUAtAddress(uint8_t addr, uint8_t &whoAmIOut, String &modelOut) {
+  Wire.beginTransmission(addr);
+  if (Wire.endTransmission() != 0) {
+    return false; // No ACK from this address
+  }
+
+  // Read WHO_AM_I register (0x75)
+  Wire.beginTransmission(addr);
+  Wire.write(0x75);
+  if (Wire.endTransmission(false) != 0) {
+    Wire.beginTransmission(addr);
+    Wire.write(0x75);
+    if (Wire.endTransmission(true) != 0) return false;
+  }
+
+  if (Wire.requestFrom((int)addr, 1) != 1) {
+    return false;
+  }
+
+  uint8_t who = Wire.read();
+  whoAmIOut = who;
+
+  switch (who) {
+    case 0x68:
+      modelOut = "MPU-6050";
+      return true;
+    case 0x70:
+      modelOut = "MPU-6500";
+      return true;
+    case 0x71:
+      modelOut = "MPU-9250 (MPU6500 core)";
+      return true;
+    case 0x73:
+      modelOut = "MPU-9255 (MPU6500 core)";
+      return true;
+    case 0x72:
+    case 0x98:
+    case 0x12:
+      modelOut = "MPU-Clone (0x" + String(who, HEX) + ")";
+      return true;
+    default:
+      // If any non-zero, non-0xFF value responds, an I2C sensor responded
+      if (who != 0x00 && who != 0xFF) {
+        modelOut = "MPU-Compatible (WHO_AM_I=0x" + String(who, HEX) + ")";
+        return true;
+      }
+      return false;
+  }
+}
+
+/**
+ * Configure and wake up an MPU-6050 or MPU-6500 at the given I2C address.
+ * Directly initializes power management, clock source, full-scale ranges,
+ * digital filters, and wakes the chip from sleep mode.
+ */
+bool setupMPUDevice(uint8_t addr, const String &model) {
+  Serial.printf("[MPU] Configuring %s at I2C address 0x%02X...\n", model.c_str(), addr);
+
+  // 1. Device Reset
+  Wire.beginTransmission(addr);
+  Wire.write(0x6B); // PWR_MGMT_1
+  Wire.write(0x80); // Reset
+  Wire.endTransmission();
+  delay(100);
+
+  // 2. Wake up device & select PLL clock source (Auto-selects best clock: gyro PLL if ready, else internal osc)
+  Wire.beginTransmission(addr);
+  Wire.write(0x6B); // PWR_MGMT_1
+  Wire.write(0x01); // ClockSource = Auto/PLL_X, Sleep = 0
+  if (Wire.endTransmission() != 0) {
+    Serial.println("[MPU] ERROR: Failed to wake device from sleep!");
+    return false;
+  }
+  delay(30);
+
+  // 3. Enable Accelerometer & Gyroscope axes (PWR_MGMT_2: all 0)
+  Wire.beginTransmission(addr);
+  Wire.write(0x6C); // PWR_MGMT_2
+  Wire.write(0x00); // All 6 axes enabled
+  Wire.endTransmission();
+  delay(10);
+
+  // 4. Sample Rate Divider: 1kHz / (1 + 4) = 200Hz
+  Wire.beginTransmission(addr);
+  Wire.write(0x19); // SMPLRT_DIV
+  Wire.write(0x04);
+  Wire.endTransmission();
+
+  // 5. Digital Low Pass Filter (DLPF): 42Hz / 44Hz filter
+  Wire.beginTransmission(addr);
+  Wire.write(0x1A); // CONFIG
+  Wire.write(0x03);
+  Wire.endTransmission();
+
+  // 6. Gyro Full Scale Range: ±250 deg/s (0x00)
+  Wire.beginTransmission(addr);
+  Wire.write(0x1B); // GYRO_CONFIG
+  Wire.write(0x00);
+  Wire.endTransmission();
+
+  // 7. Accel Full Scale Range: ±2g (0x00)
+  Wire.beginTransmission(addr);
+  Wire.write(0x1C); // ACCEL_CONFIG
+  Wire.write(0x00);
+  Wire.endTransmission();
+
+  // 8. If MPU-6500 or MPU-9250, configure ACCEL_CONFIG_2 (0x1D) & USER_CTRL
+  if (model.indexOf("6500") >= 0 || model.indexOf("9250") >= 0 || model.indexOf("9255") >= 0) {
+    Wire.beginTransmission(addr);
+    Wire.write(0x1D); // ACCEL_CONFIG_2
+    Wire.write(0x03); // Accel DLPF 44.8Hz
+    Wire.endTransmission();
+
+    Wire.beginTransmission(addr);
+    Wire.write(0x6A); // USER_CTRL
+    Wire.write(0x00); // Disable I2C Master mode
+    Wire.endTransmission();
+  }
+
+  // Configure Electroniccats MPU library instance with the detected address
+  mpu.setAddress(addr, &Wire);
+  mpu.initialize();
+  delay(20);
+
+  // Ensure Sleep bit is cleared again after library initialize
+  Wire.beginTransmission(addr);
+  Wire.write(0x6B);
+  Wire.write(0x01); // Clock PLL, SLEEP=0
+  Wire.endTransmission();
+
+  // Verify motion read
+  int16_t tax, tay, taz, tgx, tgy, tgz;
+  mpu.getMotion6(&tax, &tay, &taz, &tgx, &tgy, &tgz);
+  Serial.printf("[MPU] Test read -> Ax:%d Ay:%d Az:%d | Gx:%d Gy:%d Gz:%d\n",
+                tax, tay, taz, tgx, tgy, tgz);
+
+  return true;
+}
+
+/* =========================================================================
    SETUP
    ========================================================================= */
 void setup() {
   Serial.begin(115200);
-  delay(800);
-  Serial.println("\n=== Sign Language Glove Initializing ===");
+  delay(1000);
+  Serial.println();
+  Serial.println("==================================================");
+  Serial.println("   Sign Language Glove (ESP32-S3 N16R8 Online)   ");
+  Serial.println("==================================================");
   Serial.println("Commands: 't' = test mode, 'c' = recalibrate");
+  Serial.flush();
 
   // SPI + TFT
-  SPI.begin(18, 19, 23, TFT_CS);
+  SPI.begin(TFT_SCK, TFT_MISO, TFT_MOSI, TFT_CS);
   tft.initR(INITR_BLACKTAB);
   tft.setSPISpeed(8000000);
   tft.setRotation(3); // Landscape, pins on left
   tft.fillScreen(ST77XX_BLACK);
 
-  // I2C + MPU6050
-  Wire.begin(21, 22);
-  delay(100); // Give MPU6050 time to power up
+  // I2C + Multi-Address MPU6050 / MPU6500 Detection
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+  Wire.setTimeOut(50); // Prevent bus lockup if lines are floating
+  delay(100); // Give MPU6050 / MPU6500 time to power up
   
-  // -- I2C Scanner for debugging --
-  Serial.println("\n[I2C] Scanning for devices...");
-  bool foundAt68 = false;
-  int nDevices = 0;
-  for(byte address = 1; address < 127; address++ ) {
-    Wire.beginTransmission(address);
-    if (Wire.endTransmission() == 0) {
-      Serial.printf("[I2C] Device found at address 0x%02X\n", address);
-      if (address == 0x68) foundAt68 = true;
-      nDevices++;
+  Serial.println("\n[I2C] Scanning bus for MPU6050 / MPU6500 sensors...");
+  Serial.printf("[I2C] Bus pins: SDA=GPIO %d, SCL=GPIO %d\n", I2C_SDA_PIN, I2C_SCL_PIN);
+
+  // Step 1: Probe primary IMU addresses 0x68 (AD0=GND) and 0x69 (AD0=VCC)
+  uint8_t candidateAddresses[] = {0x68, 0x69};
+  bool found = false;
+
+  for (int i = 0; i < 2; i++) {
+    uint8_t addr = candidateAddresses[i];
+    uint8_t who = 0;
+    String model = "";
+    if (probeIMUAtAddress(addr, who, model)) {
+      mpuAddress = addr;
+      mpuWhoAmI = who;
+      mpuChipModel = model;
+      found = true;
+      Serial.printf("[I2C] Match! Detected %s at address 0x%02X (WHO_AM_I = 0x%02X)\n",
+                    model.c_str(), addr, who);
+      break;
     }
   }
-  if (nDevices == 0) Serial.println("[I2C] No I2C devices found! Check wiring (SDA=21, SCL=22).");
-  // -------------------------------
 
-  mpu.initialize();
-  delay(50);
-  mpuConnected = mpu.testConnection();
-  
-  if (mpuConnected) {
-    Serial.println("[MPU] MPU6050 connected and verified (WHO_AM_I matched).");
-  } else if (foundAt68) {
-    Serial.println("[MPU] MPU6050 failed WHO_AM_I, but found on I2C bus! (Likely a clone chip). Forcing connection true.");
-    mpuConnected = true;
+  // Step 2: Fallback scan across all I2C addresses (1..126) if not found at 0x68 or 0x69
+  if (!found) {
+    Serial.println("[I2C] Probing 0x68 & 0x69 yielded no response. Scanning full bus (1..126)...");
+    for (byte addr = 1; addr < 127; addr++) {
+      uint8_t who = 0;
+      String model = "";
+      if (probeIMUAtAddress(addr, who, model)) {
+        mpuAddress = addr;
+        mpuWhoAmI = who;
+        mpuChipModel = model;
+        found = true;
+        Serial.printf("[I2C] Discovered %s at address 0x%02X (WHO_AM_I = 0x%02X)!\n",
+                      model.c_str(), addr, who);
+        break;
+      }
+    }
+  }
+
+  if (found) {
+    mpuConnected = setupMPUDevice(mpuAddress, mpuChipModel);
+    if (mpuConnected) {
+      Serial.printf("[MPU] %s successfully initialized and active at 0x%02X!\n",
+                    mpuChipModel.c_str(), mpuAddress);
+    }
   } else {
-    Serial.println("[MPU] MPU6050 NOT FOUND -- running WITHOUT gyroscope.");
-    Serial.println("[MPU] IMU-based gestures will use flex sensors only.");
+    Serial.println("[MPU] WARNING: No MPU6050 or MPU6500 found on I2C bus!");
+    Serial.printf("[MPU] Check wiring: SDA -> GPIO %d, SCL -> GPIO %d, VCC -> 3.3V, GND -> GND\n",
+                  I2C_SDA_PIN, I2C_SCL_PIN);
+    Serial.println("[MPU] Glove will run in flex-only recognition mode.");
+    mpuConnected = false;
   }
 
   // Flex sensor pins (ADC) — configure for full 0-3.3V range
-  analogSetWidth(12); // 12-bit ADC resolution (0-4095)
+#if defined(CONFIG_IDF_TARGET_ESP32)
+  analogSetWidth(12);
+#endif
+  analogReadResolution(12); // Universal ESP32 / ESP32-S3 12-bit ADC (0-4095)
   for (int i = 0; i < 5; i++) {
     pinMode(FLEX_PINS[i], INPUT);
     analogSetPinAttenuation(FLEX_PINS[i], ADC_11db); // Full 0-3.3V input range
@@ -773,9 +1018,18 @@ void setup() {
 
   // Initialize WiFi
   tft.fillScreen(ST7735_BLACK);
-  tft.setCursor(5, 20);
-  tft.setTextColor(ST7735_WHITE);
+  tft.setCursor(5, 10);
   tft.setTextSize(1);
+  if (mpuConnected) {
+    tft.setTextColor(0x07E0); // Green
+    tft.printf("IMU: %s (0x%02X) OK\n", mpuChipModel.c_str(), mpuAddress);
+  } else {
+    tft.setTextColor(ST7735_RED);
+    tft.print("IMU: NOT FOUND (Flex Only)\n");
+  }
+
+  tft.setCursor(5, 30);
+  tft.setTextColor(ST7735_WHITE);
   tft.print("Connecting to WiFi...");
   
   WiFi.mode(WIFI_STA);

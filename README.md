@@ -12,12 +12,28 @@ A modern React application built with Vite that serves as the central hub:
 - **Model Trainer**: Easily record and train your own custom gestures directly in the browser.
 
 ### 2. Embedded Smart Glove (`/src`)
-An ESP32-based wearable device that acts as a physical controller/input method:
-- **Microcontroller**: ESP32 DOIT DevKit V1.
+An ESP32 / ESP32-S3 based wearable device that acts as a physical controller/input method:
+- **Microcontroller**: ESP32-S3 N16R8 (16MB Flash, 8MB Octal PSRAM) or ESP32 DOIT DevKit V1.
 - **Finger Tracking**: 5x Flex Sensors that map finger bend percentage (0-100%).
-- **Orientation**: MPU6050 IMU tracking Roll and Pitch to distinguish similar signs.
+- **Orientation**: Dual-compatible MPU-6050 / MPU-6500 / MPU-9250 IMU tracking Roll and Pitch with automatic multi-address detection (`0x68` / `0x69`) and hardware register wake-up.
 - **Local Display**: 1.8" ST7735 SPI TFT Screen for offline feedback.
 - **Connectivity**: Streams live telemetry via WebSockets/Serial to the React Web App.
+
+#### ESP32-S3 N16R8 Pinout
+| Component | Function | ESP32-S3 Pin | Classic ESP32 Pin |
+|-----------|----------|--------------|-------------------|
+| Thumb Flex | Analog ADC1 | GPIO 4 | GPIO 33 |
+| Index Flex | Analog ADC1 | GPIO 5 | GPIO 32 |
+| Middle Flex | Analog ADC1 | GPIO 6 | GPIO 34 |
+| Ring Flex | Analog ADC1 | GPIO 7 | GPIO 35 |
+| Little Flex | Analog ADC1 | GPIO 1 | GPIO 36 (VP) |
+| IMU (MPU6050/6500) | I2C SDA | GPIO 8 | GPIO 21 |
+| IMU (MPU6050/6500) | I2C SCL | GPIO 9 | GPIO 22 |
+| ST7735 TFT | CS | GPIO 10 | GPIO 5 |
+| ST7735 TFT | DC | GPIO 14 | GPIO 2 |
+| ST7735 TFT | RST | GPIO 15 | GPIO 4 |
+| ST7735 TFT | SCK | GPIO 12 | GPIO 18 |
+| ST7735 TFT | MOSI | GPIO 11 | GPIO 23 |
 
 ---
 
